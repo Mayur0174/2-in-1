@@ -1,0 +1,77 @@
+name: Build Windows exe
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+          python -c "import numpy, soundcard; print('numpy', numpy.__version__)"
+
+      - name: Engine tests (simulated devices)
+        run: python -m pytest -q tests
+
+      - name: Build DualAudio.exe
+        run: >
+          pyinstaller --noconfirm --clean --onefile --windowed
+          --name DualAudio
+          --icon assets\dualaudio.ico
+          --add-data "assets\dualaudio.ico;assets"
+          --version-file version_info.txt
+          --collect-data soundcard
+          --hidden-import _cffi_backend
+          main.py
+
+      - name: Build DualAudio-CLI-Test.exe
+        run: >
+          pyinstaller --noconfirm --onefile --console
+          --name DualAudio-CLI-Test
+          --icon assets\dualaudio.ico
+          --collect-data soundcard
+          --hidden-import _cffi_backend
+          cli_test.py
+
+      - name: Self-test packaged exe
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "selftest.txt"
+          $p = Start-Process -FilePath "dist\DualAudio.exe" -ArgumentList "--selftest", "`"$out`"" -Wait -PassThru
+          Get-Content $out
+          if (-not (Select-String -Path $out -Pattern "SELFTEST OK" -Quiet)) { throw "self-test failed (exit $($p.ExitCode))" }
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress | Out-Null
+            $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          & $iscc installer\DualAudio.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DualAudio-windows
+          path: |
+            dist/DualAudio.exe
+            dist/DualAudio-Setup.exe
+            dist/DualAudio-CLI-Test.exe
+          if-no-files-found: error
