@@ -29,6 +29,7 @@ hardware; by default it is the `soundcard` module.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 import warnings
@@ -45,10 +46,20 @@ BLOCK_FRAMES = 480                       # 10 ms
 FRAMES_PER_MS = SAMPLE_RATE // 1000      # 48
 
 MAX_DELAY_MS = 1000
-PLAYER_BUFFER_FRAMES = 1920              # 40 ms WASAPI render buffer
-RECORDER_BUFFER_FRAMES = 4800            # 100 ms WASAPI capture buffer
-JITTER_FRAMES = BLOCK_FRAMES             # 10 ms cushion against capture jitter
-READ_TIMEOUT_S = 0.015                   # wait this long for data, then play silence
+PLAYER_BUFFER_FRAMES = 2880              # 60 ms WASAPI render buffer
+RECORDER_BUFFER_FRAMES = 9600            # 200 ms WASAPI capture buffer
+# Safety buffer: audio kept in every target's FIFO on top of its delay, so
+# irregular capture (virtual cables deliver audio in bursts) never runs a
+# target dry.  It is the same for all targets, so it does not affect sync.
+DEFAULT_BUFFER_MS = 60
+MIN_BUFFER_MS = 20
+MAX_BUFFER_MS = 300
+AUTO_BUFFER_STEP_MS = 20                 # auto mode: raise by this per dropout…
+AUTO_BUFFER_COOLDOWN_S = 1.5             # …at most this often
+SILENCE_DETECT_S = 0.2                   # see _relax_silence_detection()
+READ_TIMEOUT_S = 0.02                    # wait this long for data, then play silence
+DRY_MARGIN_S = 0.008                     # …or until the device has only this much left
+SIGNAL_THRESHOLD = 1e-4                  # peak above this = audio is playing
 SOFT_TOLERANCE_FRAMES = 240              # 5 ms: correct gradually beyond this
 LEVEL_OFFSET_FRAMES = 0                  # natural mean FIFO level relative to target
 HARD_TOLERANCE_FRAMES = 10 * BLOCK_FRAMES  # 100 ms: cut at once above this
@@ -91,6 +102,52 @@ def _com_init_thread() -> None:
         import ctypes
         ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
     except Exception:
+        pass
+
+
+def _boost_audio_thread() -> None:
+    """Register the calling thread with MMCSS ("Pro Audio") so Windows gives it
+    real-time scheduling priority; fall back to a high thread priority."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        avrt = ctypes.WinDLL("avrt")
+        avrt.AvSetMmThreadCharacteristicsW.restype = wintypes.HANDLE
+        task = wintypes.DWORD(0)
+        if avrt.AvSetMmThreadCharacteristicsW("Pro Audio", ctypes.byref(task)):
+            return
+    except Exception:
+        pass
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.SetThreadPriority(k32.GetCurrentThread(), 2)  # THREAD_PRIORITY_HIGHEST
+    except Exception:
+        pass
+
+
+def _relax_silence_detection(recorder) -> None:
+    """soundcard returns zeros if the loopback delivers nothing for 4 device
+    periods (~40 ms), assuming nothing is playing.  Virtual cables can be late
+    by more than that while audio IS playing; the zeros then get inserted *in
+    addition* to the late audio, which sounds like breaks.  Only treat gaps
+    longer than SILENCE_DETECT_S as silence."""
+    cls = type(recorder)
+    prop = getattr(cls, "deviceperiod", None)
+    if not isinstance(prop, property) or getattr(cls, "_dualaudio_relaxed", False):
+        return
+
+    class _Relaxed(cls):  # type: ignore[misc, valid-type]
+        _dualaudio_relaxed = True
+
+        @property
+        def deviceperiod(self):
+            default, minimum = prop.fget(self)
+            return max(default, SILENCE_DETECT_S / 4), minimum
+
+    try:
+        recorder.__class__ = _Relaxed
+    except TypeError:
         pass
 
 
@@ -277,6 +334,7 @@ class TargetStream:
         self.underrun_frames = 0
         self.dropped_frames = 0
         self.repeated_frames = 0
+        self.dropouts = 0              # times the FIFO ran dry while audio was playing
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name=f"play:{name}", daemon=True)
 
@@ -314,6 +372,7 @@ class TargetStream:
     # -- thread body
     def _run(self) -> None:
         _com_init_thread()
+        _boost_audio_thread()
         try:
             while not self._stop.is_set():
                 speaker = self.engine.find_speaker(self.name)
@@ -346,13 +405,14 @@ class TargetStream:
         fifo = self.fifo
         device_frames = int(getattr(player, "buffersize", PLAYER_BUFFER_FRAMES) or PLAYER_BUFFER_FRAMES)
         device_frames = max(BLOCK_FRAMES, min(device_frames, SAMPLE_RATE // 2))
-        applied = self._delay_ms * FRAMES_PER_MS
+        engine = self.engine
+        applied = (self._delay_ms + engine.buffer_ms) * FRAMES_PER_MS
 
         # Pre-fill: the device buffer is filled from the first frames we read,
-        # so add its size on top of the wanted delay.  The FIFO then settles at
-        # `applied + JITTER_FRAMES`, and total latency = delay + a constant.
+        # so add its size on top of delay + safety buffer.  The FIFO then
+        # settles at `applied`, and total latency = delay + a common constant.
         fifo.clear()
-        fifo.prepend_silence(applied + JITTER_FRAMES + device_frames)
+        fifo.prepend_silence(applied + device_frames)
         self.active = True
         self.status = "Playing"
         log.info("target %r playing (device buffer %d frames)", self.name, device_frames)
@@ -363,9 +423,10 @@ class TargetStream:
 
         level_sum = 0
         reads = -WARMUP_READS              # ignore the start-up transient
+        was_playing_audio = False
         while not self._stop.is_set():
-            wanted = self._delay_ms * FRAMES_PER_MS
-            if wanted != applied:                     # live delay change
+            wanted = (self._delay_ms + engine.buffer_ms) * FRAMES_PER_MS
+            if wanted != applied:                     # live delay / buffer change
                 if wanted > applied:
                     fifo.prepend_silence(wanted - applied)
                 else:
@@ -373,13 +434,27 @@ class TargetStream:
                 applied = wanted
                 level_sum = reads = 0
 
-            block, padded = fifo.read(BLOCK_FRAMES, READ_TIMEOUT_S)
+            # Wait for audio only as long as the device still has some queued;
+            # insert silence just before it would actually run dry.
+            timeout = READ_TIMEOUT_S
+            if free_frames is not None:
+                free = free_frames()
+                if free < BLOCK_FRAMES:          # sleep until a block fits (low CPU)
+                    time.sleep((BLOCK_FRAMES - free) / SAMPLE_RATE)
+                    free = BLOCK_FRAMES
+                queued_s = (device_frames - free) / SAMPLE_RATE
+                timeout = max(0.002, queued_s - DRY_MARGIN_S)
+            block, padded = fifo.read(BLOCK_FRAMES, timeout)
             if padded:
                 self.underrun_frames += padded
+                if was_playing_audio and reads > 0:   # audible break
+                    self.dropouts += 1
+                    engine._on_dropout(self)
+            was_playing_audio = bool(block.size) and float(np.abs(block[::4]).max()) > SIGNAL_THRESHOLD
 
             # ---- drift correction
             level = len(fifo)
-            target_level = applied + JITTER_FRAMES
+            target_level = applied
             if level - target_level > HARD_TOLERANCE_FRAMES:
                 self.dropped_frames += fifo.drop(level - target_level)
                 level_sum = reads = 0
@@ -390,7 +465,6 @@ class TargetStream:
                     level_sum = 0
                 elif reads >= DRIFT_WINDOW_READS:
                     error = level_sum // reads - target_level - LEVEL_OFFSET_FRAMES
-                    log.debug("target %r fifo error %d frames", self.name, error)
                     if error > SOFT_TOLERANCE_FRAMES:          # device slower than source
                         self.dropped_frames += fifo.drop(min(SOFT_STEP_MAX_FRAMES, error))
                     elif error < -SOFT_TOLERANCE_FRAMES:       # device faster than source
@@ -400,10 +474,6 @@ class TargetStream:
             vol = self._volume
             if vol != 1.0:
                 block = block * np.float32(vol)
-            if free_frames is not None:
-                free = free_frames()
-                if free < BLOCK_FRAMES:
-                    time.sleep((BLOCK_FRAMES - free) / SAMPLE_RATE)
             player.play(block)
 
 
@@ -420,6 +490,28 @@ class AudioEngine:
         self.capture_status = "Stopped"
         self.level = 0.0               # peak of the latest captured block (0..1)
         self.running = False
+        self._buffer_ms = DEFAULT_BUFFER_MS
+        self.auto_buffer = True
+        self._last_raise = 0.0
+        self.capture_max_gap_ms = 0.0  # longest wait for loopback data (stats)
+
+    @property
+    def buffer_ms(self) -> int:
+        return self._buffer_ms
+
+    @buffer_ms.setter
+    def buffer_ms(self, value: int) -> None:
+        self._buffer_ms = int(max(MIN_BUFFER_MS, min(MAX_BUFFER_MS, value)))
+
+    def _on_dropout(self, target: "TargetStream") -> None:
+        now = time.monotonic()
+        log.info("dropout on %r (buffer %d ms, total dropouts %d)",
+                 target.name, self._buffer_ms, target.dropouts)
+        if self.auto_buffer and now - self._last_raise >= AUTO_BUFFER_COOLDOWN_S \
+                and self._buffer_ms < MAX_BUFFER_MS:
+            self._last_raise = now
+            self.buffer_ms = self._buffer_ms + AUTO_BUFFER_STEP_MS
+            log.info("auto buffer raised to %d ms", self._buffer_ms)
 
     # -- backend / devices
     @property
@@ -499,6 +591,10 @@ class AudioEngine:
             if not targets:
                 raise ValueError("Tick at least one target device.")
             self.source_name = source_name
+            # Hand the GIL between threads more often (default 5 ms) so the
+            # audio threads are never kept waiting long.
+            sys.setswitchinterval(0.002)
+            self._last_raise = 0.0
             self._stop.clear()
             self.running = True
             for name, delay_ms, volume in targets:
@@ -567,12 +663,17 @@ class AudioEngine:
         t = self._targets.get(name)
         return t.status if t is not None else None
 
+    def target_dropouts(self, name: str) -> int:
+        t = self._targets.get(name)
+        return t.dropouts if t is not None else 0
+
     def targets(self) -> tuple[TargetStream, ...]:
         return self._targets_snapshot
 
     # -- capture thread
     def _capture_run(self) -> None:
         _com_init_thread()
+        _boost_audio_thread()
         try:
             while not self._stop.is_set():
                 mic = self.find_loopback(self.source_name)
@@ -582,22 +683,41 @@ class AudioEngine:
                     self._stop.wait(RETRY_SECONDS)
                     continue
                 try:
-                    with mic.recorder(samplerate=SAMPLE_RATE, channels=CHANNELS,
-                                      blocksize=RECORDER_BUFFER_FRAMES) as rec:
+                    recorder = mic.recorder(samplerate=SAMPLE_RATE, channels=CHANNELS,
+                                            blocksize=RECORDER_BUFFER_FRAMES)
+                    _relax_silence_detection(recorder)
+                    with recorder as rec:
                         self.capture_status = "Capturing"
                         log.info("capturing loopback of %r", self.source_name)
-                        while not self._stop.is_set():
-                            data = _as_stereo(rec.record(numframes=BLOCK_FRAMES))
-                            if len(data):
-                                self.level = float(np.abs(data).max())
-                            for t in self._targets_snapshot:
-                                t.push(data)
+                        self._capture_loop(rec)
                 except Exception as exc:
                     if self._stop.is_set():
                         break
-                    log.warning("capture failed: %s", exc)
+                    log.warning("capture failed: %r", exc)
                     self.capture_status = f"Source error ({exc}) – retrying…"
                     self.level = 0.0
                 self._stop.wait(RETRY_SECONDS)
         finally:
             _com_uninit_thread()
+
+    def _capture_loop(self, rec) -> None:
+        last = time.monotonic()
+        stats_since = last
+        max_gap = 0.0
+        while not self._stop.is_set():
+            data = _as_stereo(rec.record(numframes=BLOCK_FRAMES))
+            now = time.monotonic()
+            max_gap = max(max_gap, now - last)
+            last = now
+            if len(data):
+                self.level = float(np.abs(data).max())
+            for t in self._targets_snapshot:
+                t.push(data)
+            if now - stats_since >= 10.0:           # periodic diagnostics in the log
+                self.capture_max_gap_ms = max_gap * 1000
+                log.info("stats: capture max gap %.0f ms, buffer %d ms | %s",
+                         max_gap * 1000, self._buffer_ms,
+                         ", ".join(f"{t.name}: {t.dropouts} dropouts, fifo {len(t.fifo) / FRAMES_PER_MS:.0f} ms"
+                                   for t in self._targets_snapshot))
+                stats_since = now
+                max_gap = 0.0

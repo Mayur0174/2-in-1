@@ -116,6 +116,12 @@ Volume sliders (0 to 100 %) balance a loud speaker against quieter headphones.
 - **Targets**: tick each output to play on, with its own **Delay** (0 to 1000 ms) and **Volume**.
 - **Start / Stop**, **Refresh devices** (after plugging in or pairing a device).
 - **Input level**: shows whether audio is being captured.
+- **Safety buffer** (default 60 ms, **Auto** on): extra audio kept ready for
+  every output, so irregular input never makes an output run dry. VB-Cable
+  delivers audio in bursts, so this matters in Synced mode. With Auto on, the
+  buffer goes up by 20 ms whenever an output drops out, and the new value is
+  remembered. It is the same for all outputs, so it never affects sync.
+- Each output shows how many **dropouts** (breaks) it has had since Start.
 - **Start capturing automatically on launch**: combine it with the installer's
   "start when I sign in" option for a set-and-forget setup.
 - Status per device: *Playing*, or *Disconnected, retrying…* when a Bluetooth
@@ -154,9 +160,21 @@ input level bar must move while music plays.
 when it's also the source (the app prevents this), and check that no other
 "listen to this device" option is enabled in Windows Sound settings.
 
-**Crackles.** Close CPU-heavy apps, and make sure you selected the *Stereo*
-Bluetooth device. Very weak Bluetooth signal also causes dropouts, which no
-software can fix.
+**Sound breaks up or stutters (especially in Synced mode with VB-Cable).**
+1. Keep **Auto** ticked next to *Safety buffer*, or drag the buffer up (100 to
+   150 ms) until the dropout counter next to each device stops rising. The
+   buffer doesn't affect sync.
+2. Use the same sample rate everywhere. In *Control Panel → Sound*, open
+   **Properties → Advanced** for *CABLE Input* (Playback tab), for your aux and
+   for your Bluetooth device, and choose **2 channel, 24 bit, 48000 Hz** (or
+   16 bit, 48000 Hz) for each.
+3. Pick the *Stereo* Bluetooth device, not *Hands-Free*.
+4. Close CPU-heavy apps. A weak Bluetooth signal also causes dropouts, which no
+   software can fix.
+
+Every 10 s the log (`%APPDATA%\DualAudio\dualaudio.log`) records the longest
+gap in the captured audio, the buffer size and the dropouts per output. Send
+those lines when you report a problem.
 
 **Sync drifts over time.** DualAudio corrects clock drift automatically (it
 keeps each output within a few ms of its set delay). If the sync is
@@ -216,5 +234,8 @@ artifact.
 - When nothing is playing, Windows delivers no loopback data. soundcard
   substitutes silence, and the playback threads also pad with silence, so the
   outputs keep running and stay in sync.
-- The added latency beyond your delay is about 50 ms: a 40 ms device buffer
-  plus a 10 ms jitter cushion, the same for every output.
+- The added latency beyond your delay is the safety buffer (60 ms by default)
+  plus a 60 ms device buffer, about 120 ms, and the same for every output.
+  Silence is only inserted when the device is truly about to run dry.
+- Audio threads are registered with Windows MMCSS ("Pro Audio") for real-time
+  scheduling priority.

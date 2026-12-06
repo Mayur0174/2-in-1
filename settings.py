@@ -37,6 +37,8 @@ class Settings:
     targets: dict[str, TargetSettings] = field(default_factory=dict)
     autostart: bool = False
     geometry: str | None = None
+    buffer_ms: int = 60                             # safety buffer shared by all targets
+    auto_buffer: bool = True
 
     def target(self, name: str) -> TargetSettings:
         if name not in self.targets:
@@ -58,6 +60,11 @@ def load() -> Settings:
         autostart=bool(raw.get("autostart", False)),
         geometry=raw.get("geometry") or None,
     )
+    try:
+        s.buffer_ms = max(20, min(300, int(raw.get("buffer_ms", 60))))
+    except Exception:
+        pass
+    s.auto_buffer = bool(raw.get("auto_buffer", True))
     for name, t in (raw.get("targets") or {}).items():
         try:
             s.targets[str(name)] = TargetSettings(

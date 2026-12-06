@@ -11,7 +11,8 @@ import webbrowser
 from tkinter import ttk
 
 import settings as settings_mod
-from audio_engine import MAX_DELAY_MS, VB_CABLE_URL, AudioEngine, DeviceInfo
+from audio_engine import (MAX_BUFFER_MS, MAX_DELAY_MS, MIN_BUFFER_MS, VB_CABLE_URL,
+                          AudioEngine, DeviceInfo)
 
 log = logging.getLogger("dualaudio.gui")
 
@@ -189,6 +190,9 @@ class TargetRow:
             self.status.configure(text="" if self.connected else "not connected", fg=GREY)
             return
         st = self.app.engine.target_status(self.name) or ""
+        drops = self.app.engine.target_dropouts(self.name)
+        if st.startswith("Playing") and drops:
+            st += f" · {drops} dropout{'s' if drops != 1 else ''}"
         if st.startswith("Playing"):
             color = GREEN
         elif st.startswith("Disconnected"):
@@ -204,6 +208,8 @@ class App:
         self.root = root
         self.engine = engine or AudioEngine()
         self.cfg = cfg or settings_mod.load()
+        self.engine.buffer_ms = self.cfg.buffer_ms
+        self.engine.auto_buffer = self.cfg.auto_buffer
         self.rows: list[TargetRow] = []
         self.devices: list[DeviceInfo] = []
         self._source_map: dict[str, str] = {}
@@ -211,7 +217,7 @@ class App:
         self._meter = 0.0
 
         root.title(APP_TITLE)
-        root.minsize(700, 600)
+        root.minsize(700, 640)
         try:
             root.iconbitmap(default=resource_path(os.path.join("assets", "dualaudio.ico")))
         except Exception:
@@ -222,7 +228,7 @@ class App:
             except Exception:
                 pass
         else:
-            root.geometry("780x780")
+            root.geometry("780x830")
 
         self._build()
         self.refresh_devices()
@@ -286,9 +292,31 @@ class App:
         self.meter.grid(row=0, column=1, sticky="ew")
         self._meter_bar = self.meter.create_rectangle(0, 0, 0, 14, fill="#2e9e44", width=0)
 
+        # --- safety buffer
+        buf = ttk.Frame(outer)
+        buf.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        buf.columnconfigure(1, weight=1)
+        ttk.Label(buf, text="Safety buffer").grid(row=0, column=0, padx=(0, 8))
+        self.buffer_scale = ttk.Scale(buf, from_=MIN_BUFFER_MS, to=MAX_BUFFER_MS,
+                                      orient="horizontal", command=self._on_buffer_scale)
+        self.buffer_scale.grid(row=0, column=1, sticky="ew")
+        self.buffer_label = ttk.Label(buf, width=7, anchor="e")
+        self.buffer_label.grid(row=0, column=2)
+        self.auto_buffer_var = tk.BooleanVar(value=self.cfg.auto_buffer)
+        ttk.Checkbutton(buf, text="Auto (raise if the sound breaks up)",
+                        variable=self.auto_buffer_var,
+                        command=self._on_auto_buffer).grid(row=0, column=3, padx=(10, 0))
+        ttk.Label(buf, foreground=GREY, wraplength=700, justify="left",
+                  text="Extra audio kept ready for every output, so irregular input (e.g. "
+                       "VB-Cable) never runs dry. Same for all outputs, so sync is not affected; "
+                       "it only adds a little latency.").grid(row=1, column=0, columnspan=4,
+                                                                sticky="w", pady=(2, 0))
+        self.buffer_scale.set(self.engine.buffer_ms)
+        self.buffer_label.configure(text=f"{self.engine.buffer_ms} ms")
+
         # --- controls
         ctl = ttk.Frame(outer)
-        ctl.grid(row=4, column=0, sticky="ew", pady=(10, 0))
+        ctl.grid(row=5, column=0, sticky="ew", pady=(10, 0))
         self.start_btn = ttk.Button(ctl, text="▶  Start", width=12, command=self.toggle)
         self.start_btn.pack(side="left")
         ttk.Button(ctl, text="Refresh devices", command=self.refresh_devices).pack(side="left", padx=(8, 0))
@@ -298,7 +326,7 @@ class App:
 
         self.status_label = tk.Label(outer, text="Stopped", anchor="w", fg=GREY,
                                      font=("Segoe UI", 10, "bold"))
-        self.status_label.grid(row=5, column=0, sticky="ew", pady=(10, 0))
+        self.status_label.grid(row=6, column=0, sticky="ew", pady=(10, 0))
 
     def _rewrap(self, event):
         w = max(300, event.width - 30)
@@ -458,6 +486,19 @@ class App:
     def set_status(self, text: str, color: str = GREY):
         self.status_label.configure(text=text, fg=color)
 
+    def _on_buffer_scale(self, value):
+        v = int(round(float(value) / 5.0) * 5)
+        if v != self.engine.buffer_ms or v != self.cfg.buffer_ms:
+            self.engine.buffer_ms = v
+            self.cfg.buffer_ms = self.engine.buffer_ms
+            self.buffer_label.configure(text=f"{self.engine.buffer_ms} ms")
+            self.schedule_save()
+
+    def _on_auto_buffer(self):
+        self.cfg.auto_buffer = bool(self.auto_buffer_var.get())
+        self.engine.auto_buffer = self.cfg.auto_buffer
+        self.schedule_save()
+
     def _on_autostart(self):
         self.cfg.autostart = bool(self.autostart_var.get())
         self.schedule_save()
@@ -477,6 +518,11 @@ class App:
                                      fill="#d93025" if self._meter > 0.97 else "#2e9e44")
             for row in self.rows:
                 row.refresh_status(running)
+            if self.engine.buffer_ms != self.cfg.buffer_ms:   # raised automatically
+                self.cfg.buffer_ms = self.engine.buffer_ms
+                self.buffer_scale.set(self.engine.buffer_ms)
+                self.buffer_label.configure(text=f"{self.engine.buffer_ms} ms")
+                self.schedule_save()
             if running:
                 cap = self.engine.capture_status
                 playing = sum(1 for t in self.engine.targets() if t.status.startswith("Playing"))

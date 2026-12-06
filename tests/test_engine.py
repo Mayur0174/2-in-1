@@ -91,10 +91,23 @@ class FakeRecorder:
     def __exit__(self, *exc):
         return False
 
+    def _available(self):
+        frames = (time.monotonic() - self.mic.t0) * SR * self.mic.rate
+        b = self.mic.burst_frames
+        if not b:
+            return frames
+        # virtual-cable-like delivery: audio arrives in bursts of b frames,
+        # each burst up to `late_s` late (deterministic pseudo-random).
+        late = self.mic.late_s * SR * self.mic.rate
+        n = int(frames // b)
+        while n > 0 and (n * b + late * ((n * 7919) % 100) / 100.0) > frames:
+            n -= 1
+        return n * b
+
     def record(self, numframes):
-        while (time.monotonic() - self.mic.t0) * SR * self.mic.rate < self.produced + numframes:
+        while self._available() < self.produced + numframes:
             time.sleep(0.001)
-        k = np.arange(self.produced, self.produced + numframes, dtype=np.float32)
+        k = np.arange(self.produced, self.produced + numframes, dtype=np.float32) + 1.0
         self.produced += numframes
         return np.stack([k, k], axis=1)
 
@@ -106,6 +119,8 @@ class FakeLoopback:
         self.isloopback = True
         self.rate = spk.rate
         self.t0 = None
+        self.burst_frames = getattr(spk, "burst_frames", 0)
+        self.late_s = getattr(spk, "late_s", 0.0)
 
     def recorder(self, samplerate, channels, blocksize):
         return FakeRecorder(self)
@@ -144,7 +159,7 @@ def latencies(engine, backend, spk, since=0.0):
                 continue
             i = nz[0]
             play_t = start + i / (SR * spk.rate)
-            cap_t = mic.t0 + float(k[i]) / (SR * mic.rate)
+            cap_t = mic.t0 + float(k[i] - 1.0) / (SR * mic.rate)
             if play_t >= since:
                 res.append((play_t, play_t - cap_t))
     return res
@@ -245,7 +260,7 @@ def test_relative_delay_is_accurate(rig):
     lat_bt = mean_latency(engine, backend, bt, t0 + 1.0, t0 + 2.5)
     print(f"latency aux={lat_aux*1000:.1f} ms bt={lat_bt*1000:.1f} ms")
     assert lat_aux - lat_bt == pytest.approx(0.200, abs=0.012)
-    assert lat_bt < 0.075                     # added latency stays small
+    assert lat_bt < 0.150                     # delay + 60 ms buffer + 60 ms device buffer
     assert engine.target_status(aux.name) == "Playing"
 
 
@@ -330,3 +345,61 @@ def test_add_remove_target_live_and_clean_stop(rig):
     assert not engine.running
     assert threading.active_count() <= before - 1
     assert not [t for t in threading.enumerate() if t.name.startswith(("play:", "capture"))]
+
+
+def test_bursty_source_does_not_break_up(rig):
+    """Regression: with VB-Cable as source, audio arrives in irregular bursts.
+    A 0 ms-delay target used to run dry every few blocks (audible breaks)."""
+    engine, backend, src, aux, bt = rig
+    src.burst_frames = 1920        # 40 ms bursts …
+    src.late_s = 0.030             # … each up to 30 ms late
+    t0 = time.monotonic()
+    engine.start(src.name, [(aux.name, 150, 1.0), (bt.name, 0, 1.0)])
+    time.sleep(3.0)
+    tb = {t.name: t for t in engine.targets()}
+    settled = {n: t.dropouts for n, t in tb.items()}
+    time.sleep(4.0)
+    late = {n: tb[n].dropouts - settled[n] for n in tb}
+    print(f"dropouts first 3 s={settled} next 4 s={late} buffer={engine.buffer_ms} ms")
+    assert late[bt.name] == 0 and late[aux.name] == 0
+    assert engine.buffer_ms <= 140
+    t = time.monotonic()
+    lat_aux = mean_latency(engine, backend, aux, t - 1.5, t)
+    lat_bt = mean_latency(engine, backend, bt, t - 1.5, t)
+    assert lat_aux - lat_bt == pytest.approx(0.150, abs=0.015)   # still in sync
+
+
+def test_old_tiny_buffer_would_break_up(rig, monkeypatch):
+    """Shows the bug the fix addresses: a 10 ms reserve with a bursty source."""
+    engine, backend, src, aux, bt = rig
+    src.burst_frames = 1920
+    src.late_s = 0.030
+    # the old configuration: 10 ms reserve, 40 ms device buffer, fixed 15 ms wait
+    monkeypatch.setattr(ae, "MIN_BUFFER_MS", 10)
+    monkeypatch.setattr(ae, "PLAYER_BUFFER_FRAMES", 1920)
+    monkeypatch.setattr(ae, "DRY_MARGIN_S", 0.025)
+    engine.auto_buffer = False
+    engine.buffer_ms = 10
+    engine.start(src.name, [(bt.name, 0, 1.0)])
+    time.sleep(3.0)
+    assert engine.targets()[0].dropouts >= 3
+
+
+def test_auto_buffer_grows_for_very_jittery_source(rig, monkeypatch):
+    monkeypatch.setattr(ae, "AUTO_BUFFER_COOLDOWN_S", 0.5)
+    engine, backend, src, aux, bt = rig
+    src.burst_frames = 4800        # 100 ms bursts …
+    src.late_s = 0.080             # … up to 80 ms late: too much for 60 ms
+    engine.start(src.name, [(aux.name, 120, 1.0), (bt.name, 0, 1.0)])
+    time.sleep(5.0)
+    tb = {t.name: t for t in engine.targets()}
+    before = tb[bt.name].dropouts
+    raised = engine.buffer_ms
+    time.sleep(3.0)
+    print(f"buffer {raised} ms, dropouts while settling {before}, after {tb[bt.name].dropouts - before}")
+    assert raised > ae.DEFAULT_BUFFER_MS
+    assert tb[bt.name].dropouts - before == 0
+    t = time.monotonic()
+    lat_aux = mean_latency(engine, backend, aux, t - 1.5, t)
+    lat_bt = mean_latency(engine, backend, bt, t - 1.5, t)
+    assert lat_aux - lat_bt == pytest.approx(0.120, abs=0.020)
