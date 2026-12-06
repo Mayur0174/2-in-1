@@ -286,13 +286,14 @@ def test_live_delay_and_volume_changes(rig):
     sess = aux.sessions[-1]
     _, data = sess.log[-1]
     k = data[:, 0]
-    assert np.allclose(k[1:] - k[:-1], 0.5)   # ramp step halves with volume 0.5
+    d = np.diff(k.astype(np.float64))
+    assert abs(d.mean() - 0.5) < 0.005 and np.abs(d - 0.5).max() < 0.05   # step halves at volume 0.5
 
 
 def test_drift_correction_keeps_sync(rig):
     engine, backend, src, aux, bt = rig
-    aux.rate = 1.004        # device clock 0.4 % fast  (exaggerated drift)
-    bt.rate = 0.996         # device clock 0.4 % slow
+    aux.rate = 1.001        # device clock 0.1 % fast (real devices: ~0.003-0.03 %)
+    bt.rate = 0.999         # device clock 0.1 % slow
     t0 = time.monotonic()
     engine.start(src.name, [(aux.name, 150, 1.0), (bt.name, 0, 1.0)])
     time.sleep(8.0)
@@ -301,13 +302,14 @@ def test_drift_correction_keeps_sync(rig):
     late_aux = mean_latency(engine, backend, aux, t0 + 6.5, t0 + 8.0)
     late_bt = mean_latency(engine, backend, bt, t0 + 6.5, t0 + 8.0)
     print(f"aux {early_aux*1000:.1f}->{late_aux*1000:.1f}  bt {early_bt*1000:.1f}->{late_bt*1000:.1f}")
-    # uncorrected, 8 s of 0.4 % drift would be 32 ms each way (64 ms apart)
-    assert abs(late_aux - early_aux) < 0.025
-    assert abs(late_bt - early_bt) < 0.025
-    assert (late_aux - late_bt) == pytest.approx(0.150, abs=0.030)
+    # uncorrected, the latency would grow/shrink by 1 ms per second
+    assert abs(late_aux - early_aux) < 0.015
+    assert abs(late_bt - early_bt) < 0.015
+    assert (late_aux - late_bt) == pytest.approx(0.150, abs=0.015)
     tb = {t.name: t for t in engine.targets()}
-    assert tb[bt.name].dropped_frames > 0           # slow device: audio was trimmed
-    assert tb[aux.name].repeated_frames > 0         # fast device: audio was stretched
+    # corrected by playback speed, not by cutting or repeating audio
+    assert tb[bt.name].dropped_frames == 0 and tb[aux.name].repeated_frames == 0
+    assert tb[aux.name].ratio < 1.0 < tb[bt.name].ratio
 
 
 def test_disconnect_and_auto_reconnect(rig, monkeypatch):
@@ -444,3 +446,56 @@ def test_auto_raise_does_not_gap_healthy_outputs(rig, monkeypatch):
     lat_aux = mean_latency(engine, backend, aux, t - 0.4, t)
     lat_bt = mean_latency(engine, backend, bt, t - 0.4, t)
     assert lat_aux - lat_bt == pytest.approx(0.200, abs=0.015)   # sync unchanged
+
+
+# ------------------------------------------------------------------ audio quality
+def _run_resampler(signal, ratio, block=480):
+    rs = ae.DriftResampler()
+    pos, out = 0, []
+    while pos + 2000 < len(signal):
+        need = rs.frames_needed(block, ratio)
+        rs.feed(signal[pos:pos + need])
+        pos += need
+        out.append(rs.process(block, ratio))
+    return np.concatenate(out)
+
+
+def test_resampler_is_exact_passthrough_at_ratio_1():
+    rng = np.random.default_rng(1)
+    x = rng.uniform(-1, 1, (48000, 2)).astype(np.float32)
+    y = _run_resampler(x, 1.0)
+    assert np.array_equal(y, x[:len(y)])     # bit-identical: audio untouched
+
+
+@pytest.mark.parametrize("ratio", [1.0 + ae.MAX_RATIO_DEVIATION, 1.0 - ae.MAX_RATIO_DEVIATION, 1.000137])
+def test_resampler_quality_at_max_correction(ratio):
+    """Even at the largest speed correction the output is a clean sine (SNR > 70 dB)."""
+    sr, f = ae.SAMPLE_RATE, 3000.0
+    n = np.arange(sr * 2)
+    x = np.stack([np.sin(2 * np.pi * f * n / sr)] * 2, axis=1).astype(np.float32)
+    y = _run_resampler(x, ratio)[:, 0].astype(np.float64)
+    k = np.arange(len(y))
+    ideal = np.sin(2 * np.pi * f * (k * ratio) / sr)
+    seg = slice(2000, len(y) - 2000)
+    noise = y[seg] - ideal[seg]
+    snr = 10 * np.log10(np.mean(ideal[seg] ** 2) / np.mean(noise ** 2))
+    print(f"ratio {ratio:.6f}: SNR {snr:.1f} dB")
+    assert snr > 70
+
+
+def test_bursty_source_plays_without_cuts(rig):
+    """Regression for 'sound quality downgraded': the old drift correction cut or
+    replayed 10 ms chunks every 1-2 s with a bursty source. Now nothing is cut."""
+    engine, backend, src, aux, bt = rig
+    src.burst_frames = 1920
+    src.late_s = 0.030
+    engine.start(src.name, [(aux.name, 150, 1.0), (bt.name, 0, 1.0)])
+    time.sleep(4.0)            # at most one crossfaded top-up while settling
+    first = {t.name: (t.dropped_frames, t.repeated_frames, t.dropouts) for t in engine.targets()}
+    time.sleep(8.0)
+    for t in engine.targets():
+        now = (t.dropped_frames, t.repeated_frames, t.dropouts)
+        print(t.name, first[t.name], now, f"ratio {t.ratio:.6f}")
+        assert now == first[t.name]              # nothing cut, replayed or dropped out
+        assert first[t.name][0] + first[t.name][1] <= 50 * 48
+        assert abs(t.ratio - 1.0) < 0.001

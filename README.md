@@ -226,11 +226,14 @@ artifact.
 - **Delay**: the FIFO is pre-filled with silence. Its steady level *is* the delay,
   accurate to the sample. A live change inserts silence or skips audio, with a
   short crossfade.
-- **Drift correction**: the average FIFO level is checked every 0.5 s. If an
-  output's clock runs slow, a few ms of audio are skipped. If it runs fast,
-  a few ms are replayed. Both use a crossfade, so the outputs stay within
-  about 5 ms of their set delay. More than about 100 ms of excess is cut at
-  once. An empty FIFO never blocks: silence is played instead.
+- **Drift correction by resampling**: each output's playback speed is nudged
+  by at most 0.2 % (3.5 cents, inaudible) so its FIFO level, averaged over
+  about 2 s, stays on target. Nothing is cut or repeated. A 16-tap
+  windowed-sinc resampler keeps it clean: bit-identical when no correction is
+  needed, and a 91 dB signal-to-noise ratio at the maximum correction. Only
+  after a real dropout or a stall (an offset of 15 ms or more) is the offset
+  removed at once, with a crossfade. An empty FIFO never blocks: silence is
+  played instead.
 - When nothing is playing, Windows delivers no loopback data. soundcard
   substitutes silence, and the playback threads also pad with silence, so the
   outputs keep running and stay in sync.

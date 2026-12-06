@@ -60,11 +60,18 @@ SILENCE_DETECT_S = 0.2                   # see _relax_silence_detection()
 READ_TIMEOUT_S = 0.02                    # wait this long for data, then play silence
 DRY_MARGIN_S = 0.008                     # …or until the device has only this much left
 SIGNAL_THRESHOLD = 1e-4                  # peak above this = audio is playing
-SOFT_TOLERANCE_FRAMES = 240              # 5 ms: correct gradually beyond this
-LEVEL_OFFSET_FRAMES = 0                  # natural mean FIFO level relative to target
 HARD_TOLERANCE_FRAMES = 10 * BLOCK_FRAMES  # 100 ms: cut at once above this
-SOFT_STEP_MAX_FRAMES = BLOCK_FRAMES      # trim at most 10 ms per correction
-DRIFT_WINDOW_READS = 50                  # average the FIFO level over 0.5 s
+# Drift correction by resampling: each target's playback speed is nudged by
+# at most MAX_RATIO_DEVIATION (0.2 % = 3.5 cents, inaudible) so its FIFO level
+# converges on the target level.  Nothing is skipped or repeated.
+LEVEL_SMOOTHING_S = 2.0                  # FIFO level is averaged over ~2 s
+CORRECTION_TIME_S = 5.0                  # a level error is corrected over ~5 s
+MAX_RATIO_DEVIATION = 0.002
+# Big offsets (only after a real dropout or a stall) are removed at once with a
+# crossfade instead of waiting tens of seconds for the speed correction.
+BIG_ERROR_FRAMES = 15 * 48               # 15 ms
+BIG_STEP_MAX_FRAMES = 50 * 48
+BIG_HOLDOFF_READS = 200                  # at most once every ~2 s
 WARMUP_READS = 20                        # skip the first 0.2 s after (re)opening
 CROSSFADE_FRAMES = 64                    # ~1.3 ms crossfade on drops
 MAX_REPEAT_FRAMES = 50 * FRAMES_PER_MS   # longer delay increases insert silence
@@ -320,6 +327,71 @@ def _default_backend():
     return soundcard
 
 
+# ---------------------------------------------------------------- resampler
+_TAPS = 16
+_HALF = _TAPS // 2
+_PHASES = 256
+
+
+def _make_sinc_table() -> np.ndarray:
+    """Kaiser-windowed sinc kernels for _PHASES+1 fractional offsets."""
+    frac = np.arange(_PHASES + 1, dtype=np.float64)[:, None] / _PHASES
+    x = (np.arange(_TAPS)[None, :] - (_HALF - 1)) - frac      # tap distance to the point
+    beta = 8.0
+    arg = np.clip(1.0 - (x / _HALF) ** 2, 0.0, None)
+    window = np.i0(beta * np.sqrt(arg)) / np.i0(beta)
+    kernel = np.sinc(x) * window
+    kernel /= kernel.sum(axis=1, keepdims=True)
+    return kernel.astype(np.float32)
+
+
+_SINC = _make_sinc_table()
+
+
+class DriftResampler:
+    """Streams audio at a playback-speed ratio very close to 1.
+
+    ratio = input frames consumed per output frame.  At ratio 1 with an integer
+    read position the 16-tap windowed-sinc kernel is an exact pass-through, so
+    audio is untouched until a correction is actually needed."""
+
+    def __init__(self):
+        self.buf = np.zeros((_HALF - 1, CHANNELS), dtype=np.float32)   # history
+        self.t = float(_HALF - 1)          # read position inside buf
+
+    def frames_needed(self, n_out: int, ratio: float) -> int:
+        last = self.t + (n_out - 1) * ratio
+        return max(0, int(np.floor(last)) + _HALF + 1 - len(self.buf))
+
+    def buffered(self) -> float:
+        return len(self.buf) - self.t
+
+    def feed(self, data: np.ndarray) -> None:
+        self.buf = np.concatenate((self.buf, data)) if len(data) else self.buf
+
+    def process(self, n_out: int, ratio: float) -> np.ndarray:
+        pos = self.t + np.arange(n_out, dtype=np.float64) * ratio
+        i = np.floor(pos).astype(np.int64)
+        phase = (pos - i) * _PHASES
+        p0 = np.floor(phase).astype(np.int64)
+        a = (phase - p0).astype(np.float32)[:, None]
+        kernel = _SINC[p0] * (1.0 - a) + _SINC[np.minimum(p0 + 1, _PHASES)] * a  # (n, taps)
+        idx = i[:, None] + (np.arange(_TAPS) - (_HALF - 1))[None, :]
+        short = int(idx[-1, -1]) + 1 - len(self.buf)
+        if short > 0:                       # never index past the data we have
+            self.buf = np.concatenate((self.buf, np.zeros((short, CHANNELS), np.float32)))
+        taps = self.buf[idx]                                                  # (n, taps, ch)
+        out = np.einsum("nt,ntc->nc", kernel, taps, optimize=False).astype(np.float32)
+        t_next = self.t + n_out * ratio
+        keep_from = int(np.floor(t_next)) - (_HALF - 1)
+        self.buf = self.buf[keep_from:]
+        self.t = t_next - keep_from
+        # snap tiny float error so ratio 1 stays an exact pass-through
+        if abs(self.t - round(self.t)) < 1e-9:
+            self.t = float(round(self.t))
+        return out
+
+
 # ---------------------------------------------------------------- targets
 class TargetStream:
     """One output device fed from its own FIFO by its own thread."""
@@ -336,6 +408,7 @@ class TargetStream:
         self.dropped_frames = 0
         self.repeated_frames = 0
         self.dropouts = 0              # times the FIFO ran dry while audio was playing
+        self.ratio = 1.0               # current playback-speed correction
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name=f"play:{name}", daemon=True)
 
@@ -422,8 +495,12 @@ class TargetStream:
         # full; sleeping until a block fits first keeps CPU use low.
         free_frames = getattr(player, "_render_available_frames", None)
 
-        level_sum = 0
+        resampler = DriftResampler()
+        ratio = 1.0
+        level_avg = None
+        alpha = BLOCK_FRAMES / (SAMPLE_RATE * LEVEL_SMOOTHING_S)
         reads = -WARMUP_READS              # ignore the start-up transient
+        last_big = 0                       # let the level average settle first
         was_playing_audio = False
         while not self._stop.is_set():
             wanted = (self._delay_ms + engine.buffer_ms) * FRAMES_PER_MS
@@ -436,8 +513,9 @@ class TargetStream:
                     self.repeated_frames += fifo.repeat(wanted - applied)
                 else:
                     fifo.drop(applied - wanted)
+                if level_avg is not None:             # the FIFO moved with the target
+                    level_avg += wanted - applied
                 applied = wanted
-                level_sum = reads = 0
 
             # Wait for audio only as long as the device still has some queued;
             # insert silence just before it would actually run dry.
@@ -449,7 +527,11 @@ class TargetStream:
                     free = BLOCK_FRAMES
                 queued_s = (device_frames - free) / SAMPLE_RATE
                 timeout = max(0.002, queued_s - DRY_MARGIN_S)
-            block, padded = fifo.read(BLOCK_FRAMES, timeout)
+            need = resampler.frames_needed(BLOCK_FRAMES, ratio)
+            data, padded = fifo.read(need, timeout) if need else (np.zeros((0, CHANNELS), np.float32), 0)
+            resampler.feed(data)
+            block = resampler.process(BLOCK_FRAMES, ratio)
+            reads += 1
             if padded:
                 self.underrun_frames += padded
                 if was_playing_audio and reads > 0:   # audible break
@@ -457,24 +539,32 @@ class TargetStream:
                     engine._on_dropout(self)
             was_playing_audio = bool(block.size) and float(np.abs(block[::4]).max()) > SIGNAL_THRESHOLD
 
-            # ---- drift correction
-            level = len(fifo)
-            target_level = applied
-            if level - target_level > HARD_TOLERANCE_FRAMES:
-                self.dropped_frames += fifo.drop(level - target_level)
-                level_sum = reads = 0
-            else:
-                level_sum += level
-                reads += 1
-                if reads <= 0:
-                    level_sum = 0
-                elif reads >= DRIFT_WINDOW_READS:
-                    error = level_sum // reads - target_level - LEVEL_OFFSET_FRAMES
-                    if error > SOFT_TOLERANCE_FRAMES:          # device slower than source
-                        self.dropped_frames += fifo.drop(min(SOFT_STEP_MAX_FRAMES, error))
-                    elif error < -SOFT_TOLERANCE_FRAMES:       # device faster than source
-                        self.repeated_frames += fifo.repeat(min(SOFT_STEP_MAX_FRAMES, -error))
-                    level_sum = reads = 0
+            # ---- drift correction: steer the playback speed, smoothly
+            level = len(fifo) + resampler.buffered()
+            excess = level - applied
+            if excess > HARD_TOLERANCE_FRAMES:        # way off (e.g. after a stall)
+                got = fifo.drop(int(excess))
+                self.dropped_frames += got
+                if level_avg is not None:
+                    level_avg -= got
+            elif reads > 0:
+                level_avg = level if level_avg is None else level_avg + (level - level_avg) * alpha
+                error = level_avg - applied
+                if abs(error) > BIG_ERROR_FRAMES and reads - last_big >= BIG_HOLDOFF_READS:
+                    n = int(min(abs(error), BIG_STEP_MAX_FRAMES))
+                    if error > 0:
+                        got = fifo.drop(n)
+                        self.dropped_frames += got
+                        level_avg -= got
+                    else:
+                        got = fifo.repeat(n)
+                        self.repeated_frames += got
+                        level_avg += got
+                    last_big = reads
+                    error = level_avg - applied
+                ratio = 1.0 + max(-MAX_RATIO_DEVIATION,
+                                  min(MAX_RATIO_DEVIATION, error / (SAMPLE_RATE * CORRECTION_TIME_S)))
+            self.ratio = ratio
 
             vol = self._volume
             if vol != 1.0:
