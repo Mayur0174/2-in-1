@@ -328,8 +328,11 @@ class TargetStream:
                 except Exception as exc:  # device vanished, driver error, …
                     if self._stop.is_set():
                         break
-                    log.warning("target %r failed: %s", self.name, exc)
-                    self.status = "Disconnected – retrying…"
+                    log.warning("target %r failed: %r", self.name, exc)
+                    if self.engine.find_speaker(self.name) is None:
+                        self.status = "Disconnected – retrying…"
+                    else:
+                        self.status = f"Device error ({type(exc).__name__}) – retrying…"
                 finally:
                     self.active = False
                     self.fifo.clear()
@@ -353,6 +356,10 @@ class TargetStream:
         self.active = True
         self.status = "Playing"
         log.info("target %r playing (device buffer %d frames)", self.name, device_frames)
+
+        # soundcard's play() busy-waits (1 ms sleeps) while the device buffer is
+        # full; sleeping until a block fits first keeps CPU use low.
+        free_frames = getattr(player, "_render_available_frames", None)
 
         level_sum = 0
         reads = -WARMUP_READS              # ignore the start-up transient
@@ -393,6 +400,10 @@ class TargetStream:
             vol = self._volume
             if vol != 1.0:
                 block = block * np.float32(vol)
+            if free_frames is not None:
+                free = free_frames()
+                if free < BLOCK_FRAMES:
+                    time.sleep((BLOCK_FRAMES - free) / SAMPLE_RATE)
             player.play(block)
 
 

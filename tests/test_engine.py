@@ -47,6 +47,12 @@ class FakePlayer:
         self.t_last = now
         return now
 
+    def _render_available_frames(self):      # same private hook soundcard has
+        if not self.spk.connected:
+            raise RuntimeError("AUDCLNT_E_DEVICE_INVALIDATED")
+        self._advance()
+        return int(self.buffersize - (self.written - self.played))
+
     def play(self, data):
         n = len(data)
         while True:
