@@ -67,6 +67,7 @@ SOFT_STEP_MAX_FRAMES = BLOCK_FRAMES      # trim at most 10 ms per correction
 DRIFT_WINDOW_READS = 50                  # average the FIFO level over 0.5 s
 WARMUP_READS = 20                        # skip the first 0.2 s after (re)opening
 CROSSFADE_FRAMES = 64                    # ~1.3 ms crossfade on drops
+MAX_REPEAT_FRAMES = 50 * FRAMES_PER_MS   # longer delay increases insert silence
 FIFO_CAPACITY_FRAMES = SAMPLE_RATE * 3   # 3 s
 RETRY_SECONDS = 3.0
 
@@ -427,8 +428,12 @@ class TargetStream:
         while not self._stop.is_set():
             wanted = (self._delay_ms + engine.buffer_ms) * FRAMES_PER_MS
             if wanted != applied:                     # live delay / buffer change
-                if wanted > applied:
-                    fifo.prepend_silence(wanted - applied)
+                if wanted - applied > MAX_REPEAT_FRAMES:
+                    fifo.prepend_silence(wanted - applied)   # big jump: a clean gap
+                elif wanted > applied:
+                    # small step (e.g. auto buffer raise): replay a few ms with a
+                    # crossfade instead of inserting a gap that would be audible
+                    self.repeated_frames += fifo.repeat(wanted - applied)
                 else:
                     fifo.drop(applied - wanted)
                 applied = wanted

@@ -403,3 +403,44 @@ def test_auto_buffer_grows_for_very_jittery_source(rig, monkeypatch):
     lat_aux = mean_latency(engine, backend, aux, t - 1.5, t)
     lat_bt = mean_latency(engine, backend, bt, t - 1.5, t)
     assert lat_aux - lat_bt == pytest.approx(0.120, abs=0.020)
+
+
+def _gaps(spk, since):
+    """Count silent frames inserted into the ramp signal after `since`."""
+    n = 0
+    for sess in spk.sessions:
+        started = False
+        for start, data in list(sess.log):
+            k = data[:, 0]
+            if not started:
+                nz = np.nonzero(k)[0]
+                if len(nz) == 0:
+                    continue
+                started = True
+                k = k[nz[0]:]
+            if start >= since:
+                n += int(np.count_nonzero(k == 0))
+    return n
+
+
+def test_auto_raise_does_not_gap_healthy_outputs(rig, monkeypatch):
+    """Raising the shared buffer must not insert silence into outputs that
+    were playing fine (it replays a few ms with a crossfade instead)."""
+    monkeypatch.setattr(ae, "AUTO_BUFFER_COOLDOWN_S", 0.3)
+    engine, backend, src, aux, bt = rig
+    engine.start(src.name, [(aux.name, 200, 1.0), (bt.name, 0, 1.0)])
+    time.sleep(1.5)
+    t1 = time.monotonic()
+    for _ in range(3):                       # three auto raises: 60 -> 120 ms
+        engine._on_dropout(engine.targets()[1])
+        time.sleep(0.5)
+    assert engine.buffer_ms == 120
+    time.sleep(0.5)
+    assert _gaps(aux, t1) == 0
+    assert _gaps(bt, t1) == 0
+    tb = {t.name: t for t in engine.targets()}
+    assert tb[aux.name].repeated_frames >= 3 * 20 * 48
+    t = time.monotonic()
+    lat_aux = mean_latency(engine, backend, aux, t - 0.4, t)
+    lat_bt = mean_latency(engine, backend, bt, t - 0.4, t)
+    assert lat_aux - lat_bt == pytest.approx(0.200, abs=0.015)   # sync unchanged
