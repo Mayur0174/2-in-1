@@ -45,6 +45,21 @@ def resource_path(rel: str) -> str:
     return os.path.join(base, rel)
 
 
+def _geometry_on_screen(geometry: str, root: tk.Tk) -> bool:
+    """True if a saved 'WxH+X+Y' window would be (mostly) visible."""
+    import re
+    m = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", geometry.strip())
+    if not m:
+        return False
+    try:
+        w, h, x, y = (int(v.replace("+-", "-").lstrip("+")) for v in m.groups())
+        sw = root.winfo_vrootwidth() or root.winfo_screenwidth()
+        sh = root.winfo_vrootheight() or root.winfo_screenheight()
+    except Exception:
+        return False
+    return 300 <= w <= sw + 50 and 300 <= h <= sh + 50 and -w // 2 < x < sw - 100 and 0 <= y < sh - 100
+
+
 class Link(tk.Label):
     def __init__(self, master, text, command, **kw):
         super().__init__(master, text=text, fg=BLUE, cursor="hand2", **kw)
@@ -222,7 +237,7 @@ class App:
             root.iconbitmap(default=resource_path(os.path.join("assets", "dualaudio.ico")))
         except Exception:
             pass
-        if self.cfg.geometry:
+        if self.cfg.geometry and _geometry_on_screen(self.cfg.geometry, root):
             try:
                 root.geometry(self.cfg.geometry)
             except Exception:
@@ -547,7 +562,8 @@ class App:
     def save_now(self):
         self._save_job = None
         try:
-            self.cfg.geometry = self.root.geometry()
+            if self.root.state() == "normal":     # not minimized / maximized
+                self.cfg.geometry = self.root.geometry()
         except Exception:
             pass
         settings_mod.save(self.cfg)

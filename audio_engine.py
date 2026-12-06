@@ -12,12 +12,13 @@ Design
   FIFO and hands them to the device.  `player.play()` blocks until the device
   buffer has room, so every target is paced by its own hardware clock.
 * Delay: the FIFO is pre-filled with silence, so the steady-state FIFO level
-  *is* the delay.  Changing the delay while running inserts silence (longer)
-  or drops audio with a short crossfade (shorter).
-* Drift correction: the minimum FIFO level over a one-second window is
-  compared with the target level.  Small excess is trimmed gradually (with a
-  crossfade, inaudible in practice); more than ~100 ms excess is cut at once.
-  An empty FIFO never blocks the device: silence is played instead.
+  *is* the delay (plus a safety buffer shared by all targets).  Changing the
+  delay while running inserts silence/replays (longer) or drops audio with a
+  short crossfade (shorter).
+* Drift correction: each target's playback speed is nudged by at most 0.2 %
+  through a windowed-sinc resampler so its averaged FIFO level stays on
+  target; no audio is cut or repeated.  An empty FIFO never blocks the
+  device: silence is played instead.
 * Robustness: if a device disappears (Bluetooth off / out of range) the
   thread reports "Disconnected", retries every few seconds and resumes on its
   own when the device comes back.
@@ -60,7 +61,7 @@ SILENCE_DETECT_S = 0.2                   # see _relax_silence_detection()
 READ_TIMEOUT_S = 0.02                    # wait this long for data, then play silence
 DRY_MARGIN_S = 0.008                     # …or until the device has only this much left
 SIGNAL_THRESHOLD = 1e-4                  # peak above this = audio is playing
-HARD_TOLERANCE_FRAMES = 10 * BLOCK_FRAMES  # 100 ms: cut at once above this
+HARD_TOLERANCE_FRAMES = 250 * FRAMES_PER_MS  # 250 ms excess: cut at once
 # Drift correction by resampling: each target's playback speed is nudged by
 # at most MAX_RATIO_DEVIATION (0.2 % = 3.5 cents, inaudible) so its FIFO level
 # converges on the target level.  Nothing is skipped or repeated.
@@ -100,17 +101,19 @@ def suppress_soundcard_warnings() -> None:
         pass
 
 
-def _com_init_thread() -> None:
+def _com_init_thread() -> bool:
     """Join the multithreaded COM apartment in a worker thread (Windows).
 
     soundcard initialises COM on the thread that imports it.  Worker threads
     normally join the MTA implicitly, but initialising explicitly is harmless
-    and protects against a GUI toolkit having put the main thread in an STA."""
+    and protects against a GUI toolkit having put the main thread in an STA.
+    Returns True if COM was initialised (and must be uninitialised later)."""
     try:
         import ctypes
-        ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+        hr = ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+        return (hr & 0xFFFFFFFF) < 0x80000000             # S_OK / S_FALSE
     except Exception:
-        pass
+        return False
 
 
 def _boost_audio_thread() -> None:
@@ -159,7 +162,9 @@ def _relax_silence_detection(recorder) -> None:
         pass
 
 
-def _com_uninit_thread() -> None:
+def _com_uninit_thread(initialised: bool) -> None:
+    if not initialised:
+        return
     try:
         import ctypes
         ctypes.windll.ole32.CoUninitialize()
@@ -445,7 +450,7 @@ class TargetStream:
 
     # -- thread body
     def _run(self) -> None:
-        _com_init_thread()
+        com = _com_init_thread()
         _boost_audio_thread()
         try:
             while not self._stop.is_set():
@@ -473,7 +478,7 @@ class TargetStream:
         finally:
             self.active = False
             self.status = "Stopped"
-            _com_uninit_thread()
+            _com_uninit_thread(com)
 
     def _play_loop(self, player) -> None:
         fifo = self.fifo
@@ -767,7 +772,7 @@ class AudioEngine:
 
     # -- capture thread
     def _capture_run(self) -> None:
-        _com_init_thread()
+        com = _com_init_thread()
         _boost_audio_thread()
         try:
             while not self._stop.is_set():
@@ -793,7 +798,7 @@ class AudioEngine:
                     self.level = 0.0
                 self._stop.wait(RETRY_SECONDS)
         finally:
-            _com_uninit_thread()
+            _com_uninit_thread(com)
 
     def _capture_loop(self, rec) -> None:
         last = time.monotonic()

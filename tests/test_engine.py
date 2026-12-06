@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(__file__))
 import audio_engine as ae  # noqa: E402
 from audio_engine import AudioEngine, FrameFifo  # noqa: E402
 
